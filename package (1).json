@@ -1,0 +1,7 @@
+{
+  "name": "wheel-push",
+  "version": "1.2.0",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "web-push": "^3.6.7" }
+}

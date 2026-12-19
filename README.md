@@ -1,31 +1,37 @@
-# Wheel: push, call server, and real-user test
+# WheelApp: one flat package (no folders)
 
-## 1. Push notifications (about 15 min)
-1. On your computer: `npx web-push generate-vapid-keys` (gives a public and a private key).
-2. Put this folder on GitHub, then create a free Web Service on render.com from it.
-   Environment: `VAPID_PUBLIC`, `VAPID_PRIVATE`, `CONTACT` (mailto:you@email.com).
-3. Open the app once on each phone and run in the browser console, using your Render address and the PUBLIC key:
-   `setWheelPush("https://YOUR-APP.onrender.com", "YOUR_PUBLIC_KEY")`
-4. Your `sw.js` must show the notification. If it has no push handler, add:
-```js
-self.addEventListener("push", e => {
-  const d = e.data ? e.data.json() : {};
-  e.waitUntil(self.registration.showNotification(d.title || "Wheel", { body: d.body || "New message", icon: "icon-192.png", data: { url: d.url || "/" } }));
-});
-self.addEventListener("notificationclick", e => { e.notification.close(); e.waitUntil(clients.openWindow(e.notification.data.url || "/")); });
-```
-Render's free plan sleeps and forgets saved phones on restart. Use a paid instance, or add a disk, for real use.
+Files
+- index.html     the app
+- sw.js          message and call alerts, offline copy
+- 404.html, _redirects   keep the private files below hidden on your website
+- server.js, package.json   the Wheel server on Render: alerts + SMS codes (Termii)
+- env.example.txt   the list of Render settings (no real secrets in it)
+- render-keys.txt   PRIVATE keys for Render
 
-## 2. Call server (about 10 min)
-1. Create a free account at metered.ca and copy your TURN username, password and host.
-2. In the app console: `setWheelTurn([{urls:["turn:HOST:80","turn:HOST:443?transport=tcp","turns:HOST:443?transport=tcp"],username:"USER",credential:"PASS"}])`
-3. Do this on every phone, or put the same list into `TURN_SERVERS` in the HTML.
+## 1. Website (Netlify)
+1. app.netlify.com/drop: drag this ZIP on it, then click Claim this site and sign in.
+2. Open yourlink.netlify.app/render-keys.txt. It must say "Page not found". If it shows the keys, delete the site at once.
+3. Copy your link (no slash at the end).
 
-## 3. Real-user test (20 people, 2 days)
-Use at least 2 networks (MTN, Airtel, Glo, Wi-Fi) and 2 phone brands. Check each:
-- Message arrives with the app closed (push), and tapping opens that chat
-- Voice and video call between two different networks, 5 minutes each
-- Send photo, video, voice note, location; delete for everyone
-- Post in Discover, play a video full screen
-- Poor network: switch airplane mode on and off mid-chat
-Write down what failed, the phone model and the network, and send it to me.
+## 2. Google sign-in
+Google Cloud > Google Auth Platform > Clients > WheelApp web: add your link under Authorized JavaScript origins, Save, wait 5 minutes. Audience > Publish app. Never share the Client secret.
+
+## 3. Email codes for new sign-ups (EmailJS)
+emailjs.com: add a Gmail service and a template (To = {{to_email}}, subject "Your WheelApp code: {{code}}", body "Your WheelApp code is {{code}}"). Put the Service ID, Template ID and Public Key into the line starting window.WHEEL_EMAILJS in index.html.
+
+## 4. Alerts and SMS codes (Render)
+Put server.js and package.json (NOT render-keys.txt) in a GitHub repository, make a Render Web Service (Build: npm install, Start: npm start). In Environment add VAPID_PUBLIC and VAPID_PRIVATE from render-keys.txt, and ORIGIN = your Netlify link. Free Render servers sleep, so the first alert can be late.
+
+## 5. Text-message codes (Termii)
+1. termii.com: create an account, add credit to the wallet, and under Sender ID get one approved (N-Alert is Termii's default for the DND route). Copy your API key from the dashboard.
+2. Render > your server > Environment, add:
+   TERMII_API_KEY      your Termii API key (never put it anywhere else)
+   TERMII_SENDER_ID    the approved sender ID (default N-Alert)
+   TERMII_CHANNEL      dnd (default, reaches every number) or generic
+   OTP_SIGNING_SECRET  any long random text (40+ characters)
+   ORIGIN              your website link, no slash at the end
+   FIREBASE_DB_URL     https://wheelappg-default-rtdb.firebaseio.com (turns on the already-registered check)
+   TERMII_BASE_URL    https://v4.api.termii.com (the default; only change it if your Termii dashboard shows another address)
+   Optional: ALLOWED_COUNTRY_CODES (default 234), DAILY_SMS_CAP (default 300), OTP_MINUTES (default 10).
+3. Save. Render redeploys. Open https://YOUR-SERVER.onrender.com/health. It must show "sms":true.
+4. In index.html set window.WHEEL_SMS_API_URL to your Render address. That turns test mode off by itself.
