@@ -1,232 +1,214 @@
-// Wheel server: (1) message and call alerts, (2) SMS sign-up codes through Message Central VerifyNow.
-// Every secret comes from Render's Environment, never from this file and never from index.html.
-const http = require("http"), fs = require("fs"), webpush = require("web-push");
-const {
-  VAPID_PUBLIC, VAPID_PRIVATE, ORIGIN = "*", PORT = 3000,
-  ALLOWED_COUNTRY_CODES = "234",          // countries that may receive codes, e.g. "234,1,44". Nigeria only by default (stops SMS pumping fraud).
-  DAILY_SMS_CAP = "300"                   // hard stop on codes sent per day, so a bot can never run down your Message Central credits
-} = process.env;
-
-// ---------- push alerts (unchanged) ----------
-if (VAPID_PUBLIC && VAPID_PRIVATE) webpush.setVapidDetails("mailto:admin@wheelapp.app", VAPID_PUBLIC, VAPID_PRIVATE);
-else console.warn("VAPID_PUBLIC / VAPID_PRIVATE not set: push alerts are off.");
-let subs = {}; try { subs = JSON.parse(fs.readFileSync("subs.json")); } catch (e) {}
-const save = () => fs.writeFile("subs.json", JSON.stringify(subs), () => {});
-const ringing = {}, hits = {};
-setInterval(() => { for (const k in hits) delete hits[k]; }, 60000);
-
-async function push(phone, data) {
-  for (const s of subs[phone] || []) {
-    try { await webpush.sendNotification(s, JSON.stringify(data), { urgency: "high", TTL: data.type === "message" ? 86400 : 30 }); }
-    catch (e) { if (e.statusCode === 404 || e.statusCode === 410) { subs[phone] = subs[phone].filter(x => x !== s); save(); } }
-  }
-}
-function stopRing(phone) { clearInterval(ringing[phone]); delete ringing[phone]; }
-
-// ---------- Message Central VerifyNow SMS OTP ----------
-// The credentials live only in Render's Environment (MC_CUSTOMER_ID, MC_PASSWORD). They and the auth token are never sent to the browser and never logged.
+// WheelApp SMS OTP server for Message Central VerifyNow (v3). Zero dependencies, Node 18+.
+//   POST /sms/send   { phone | (countryCode + mobileNumber), purpose }  -> { ok:true, ticket }
+//   POST /sms/verify { phone, code, ticket }                            -> { ok:true }
+//   GET  /health                                                         -> which settings are present (never their values)
+// Secrets live only in environment variables. They are never logged and never sent to the browser.
+"use strict";
+const http = require("http");
 const crypto = require("crypto");
-const MC_BASE_URL = (process.env.MC_BASE_URL || "https://cpaas.messagecentral.com").replace(/\/+$/, "");
-const MC_CUSTOMER_ID = process.env.MC_CUSTOMER_ID || "";   // "customerId" in the VerifyNow token API
-const MC_PASSWORD = process.env.MC_PASSWORD || "";         // your Message Central password; this server Base64-encodes it into the "key" field
-const MC_EMAIL = process.env.MC_EMAIL || "";               // optional ("email" in the token API)
-const SMS_ON = !!(MC_CUSTOMER_ID && MC_PASSWORD);
-const OTP_MINUTES = Math.min(60, Math.max(1, parseInt(process.env.OTP_MINUTES, 10) || 10));   // how long this server accepts a code (Message Central also enforces its own expiry)
-const OTP_LENGTH = 6;                                      // otpLength: 4 to 8 allowed by Message Central; the app expects 6
-const PIN_ATTEMPTS = 5;
-const FIREBASE_DB_URL = (process.env.FIREBASE_DB_URL || "").replace(/\/+$/, "");                                // e.g. https://wheelappg-default-rtdb.firebaseio.com  (turns on the duplicate-number check)
-let SECRET = process.env.OTP_SIGNING_SECRET || "";
-if (!SMS_ON) console.warn("MC_CUSTOMER_ID / MC_PASSWORD not set: SMS codes are off.");
-if (!SECRET) { SECRET = crypto.randomBytes(32).toString("hex"); console.warn("OTP_SIGNING_SECRET not set: codes still work, but a restart cancels codes that were just sent."); }
 
-const COUNTRIES = ALLOWED_COUNTRY_CODES.split(",").map(s => s.replace(/\D/g, "")).filter(Boolean).sort((a, b) => b.length - a.length);
+const env = (k, d = "") => String(process.env[k] || d).trim();
+const CFG = {
+  base: env("MC_BASE", "https://cpaas.messagecentral.com").replace(/\/+$/, ""),
+  customerId: env("MC_CUSTOMER_ID"),
+  keyB64: env("MC_KEY_BASE64") || (env("MC_PASSWORD") ? Buffer.from(env("MC_PASSWORD")).toString("base64") : ""),
+  // Common mistake: the value pasted as MC_PASSWORD is already the base64 "key" from Message Central. We try it as-is as a second attempt.
+  rawKeyFallback: !env("MC_KEY_BASE64") && /^[A-Za-z0-9+/]{8,}={0,2}$/.test(env("MC_PASSWORD")) && env("MC_PASSWORD").length % 4 === 0 ? env("MC_PASSWORD") : "",
+  diagKey: env("DIAG_KEY"),
+  hideDetails: env("HIDE_PROVIDER_DETAILS") === "1",
+  email: env("MC_EMAIL"),
+  authCountry: env("MC_AUTH_COUNTRY", "234"),
+  secret: env("SERVER_SECRET"),
+  origins: env("ALLOWED_ORIGINS", "*").split(",").map((s) => s.trim()).filter(Boolean),
+  otpLength: env("MC_OTP_LENGTH", "6"),
+  port: parseInt(env("PORT", "3000"), 10),
+};
 
-// Turns "+234 0803 123 4567", "08031234567" or "2348031234567" into "+2348031234567", or null if it cannot be a real number.
-function toE164(input) {
-  const raw = String(input || "").trim(); if (raw.length > 25) return null;
-  let d = raw.replace(/\D/g, ""); if (!d) return null;
-  if (!raw.startsWith("+") && /^0\d{10}$/.test(d) && COUNTRIES.includes("234")) d = "234" + d.slice(1);   // local Nigerian format 080...
-  const cc = COUNTRIES.find(c => d.startsWith(c)); if (!cc) return null;
-  const national = d.slice(cc.length).replace(/^0+/, "");                                                 // "+234 0803..." -> "+234 803..."
-  if (cc === "234" && !/^[789]\d{9}$/.test(national)) return null;                                        // Nigerian mobile: 10 digits starting 7, 8 or 9
-  if (national.length < 6 || cc.length + national.length > 15) return null;
-  return "+" + cc + national;
-}
-// "+2348031234567" -> { cc: "234", national: "8031234567" } (Message Central wants them as separate fields)
-function splitE164(e164) { const d = e164.slice(1), cc = COUNTRIES.find(c => d.startsWith(c)); return { cc, national: d.slice(cc.length) }; }
+// ---------- safe logging: never print tokens, keys, passwords or full phone numbers ----------
+const clean = (x) => String(x == null ? "" : typeof x === "object" ? (x.message || JSON.stringify(x)) : x).replace(/[^\x20-\x7E]/g, "").slice(0, 100);
+const detail = (code, msg) => CFG.hideDetails ? "" : " [Message Central " + (code || "?") + (clean(msg) ? ": " + clean(msg) : "") + "]";
+const maskPhone = (p) => { const d = String(p || "").replace(/\D/g, ""); return d.length > 6 ? d.slice(0, 3) + "****" + d.slice(-3) : "***"; };
+const log = (level, msg, extra) => console[level === "error" ? "error" : "log"](JSON.stringify({ t: new Date().toISOString(), level, msg, ...(extra || {}) }));
 
-// A ticket ties one Message Central verificationId to one phone number until it expires. The browser only carries it back; it cannot change it.
-const sign = (p) => crypto.createHmac("sha256", SECRET).update(p).digest("base64url");
-const makeTicket = (phone, verificationId) => { const p = Buffer.from(JSON.stringify({ p: phone, i: String(verificationId), e: Date.now() + OTP_MINUTES * 60000 })).toString("base64url"); return p + "." + sign(p); };
-function readTicket(t) {
-  const [p, sig] = String(t || "").split("."); if (!p || !sig) return null;
-  const good = sign(p); if (sig.length !== good.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(good))) return null;
-  try { const o = JSON.parse(Buffer.from(p, "base64url").toString()); return o.e > Date.now() && o.p && o.i ? o : null; } catch (e) { return null; }
-}
-
-// One HTTP call to Message Central. Parameters go in the query string, exactly as in the VerifyNow guide's cURL examples.
-async function mcCall(method, path, query, authToken) {
-  const c = new AbortController(), t = setTimeout(() => c.abort(), 12000);
-  try {
-    const qs = new URLSearchParams(query).toString();
-    const r = await fetch(MC_BASE_URL + path + (qs ? "?" + qs : ""), { method, headers: Object.assign({ accept: "*/*" }, authToken ? { authToken } : {}), signal: c.signal });
-    const j = await r.json().catch(() => ({}));
-    return { ok: r.ok, status: r.status, j: j && typeof j === "object" ? j : {} };
-  } finally { clearTimeout(t); }
-}
-// The numeric code Message Central reports (200, 702, 705...). Looks in data.responseCode, then responseCode, then the HTTP status.
-function mcCode(r) {
-  const c = [r.j.data && r.j.data.responseCode, r.j.responseCode].map(x => (x === undefined || x === null ? "" : String(x))).filter(Boolean);
-  return c.find(x => x !== "200") || (r.ok ? "200" : String(r.status));
-}
-
-// Authentication token: requested on the server only, cached until shortly before it expires, and renewed once if Message Central rejects it.
-let tokenCache = { value: "", exp: 0 }, tokenPending = null;
-const jwtExp = (t) => { try { return JSON.parse(Buffer.from(String(t).split(".")[1], "base64url").toString()).exp * 1000 || 0; } catch (e) { return 0; } };
-function getToken(force) {
-  if (!force && tokenCache.value && Date.now() < tokenCache.exp) return Promise.resolve(tokenCache.value);
-  if (tokenPending) return tokenPending;
-  tokenPending = (async () => {
-    const q = { customerId: MC_CUSTOMER_ID, key: Buffer.from(MC_PASSWORD).toString("base64"), scope: "NEW" };
-    if (COUNTRIES.length === 1) q.country = COUNTRIES[0];
-    if (MC_EMAIL) q.email = MC_EMAIL;
-    let r = await mcCall("GET", "/auth/v1/authentication/token", q);
-    if (r.status === 405) r = await mcCall("POST", "/auth/v1/authentication/token", q);
-    // The guide does not show the token response, so the usual field names are accepted.
-    const d = r.j.data || {}, tok = r.j.token || r.j.authToken || d.token || d.authToken;
-    if (!r.ok || !tok) { const e = new Error("token"); e.mcStatus = r.status; e.mcCode = mcCode(r); throw e; }
-    const ex = jwtExp(tok);
-    tokenCache = { value: String(tok), exp: ex > Date.now() + 120000 ? ex - 60000 : Date.now() + 30 * MIN };
-    return tokenCache.value;
-  })();
-  const clear = () => { tokenPending = null; };
-  tokenPending.then(clear, clear);
-  return tokenPending;
-}
-async function mcAuthed(method, path, query) {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const tok = await getToken(attempt > 0);
-    let r = await mcCall(method, path, query, tok);
-    if (r.status === 405) r = await mcCall(method === "GET" ? "POST" : "GET", path, query, tok);
-    if (r.status === 401 || r.status === 403) { tokenCache = { value: "", exp: 0 }; continue; }
-    return r;
+// ---------- phone formatting ----------
+// Returns { cc: "234", national: "8034926815" } or { error }.
+const CALLING_CODES = ["1","7","20","27","30","31","32","33","34","36","39","40","41","43","44","45","46","47","48","49","51","52","53","54","55","56","57","58","60","61","62","63","64","65","66","81","82","84","86","90","91","92","93","94","95","98","211","212","213","216","218","220","221","222","223","224","225","226","227","228","229","230","231","232","233","234","235","236","237","238","239","240","241","242","243","244","245","248","249","250","251","252","253","254","255","256","257","258","260","261","262","263","264","265","266","267","268","269","351","352","353","354","355","356","357","358","359","370","371","372","373","374","375","380","381","385","386","387","420","421","852","880","886","960","961","962","963","964","965","966","967","968","971","972","973","974","975","976","977","992","993","994","995","996","998"];
+function parsePhone(body) {
+  let cc = String(body.countryCode || "").replace(/\D/g, "");
+  let nat = String(body.mobileNumber || "").replace(/\D/g, "");
+  if (!cc || !nat) {
+    const all = String(body.phone || "").replace(/\D/g, "");
+    if (!all) return { error: "Enter a phone number." };
+    cc = ""; CALLING_CODES.forEach((c) => { if (all.startsWith(c) && c.length > cc.length) cc = c; });
+    if (!cc) return { error: "This phone number's country code is not recognised." };
+    nat = all.slice(cc.length);
   }
-  return { ok: false, status: 401, j: {} };
+  nat = nat.replace(/^0+/, "");                         // 0803... -> 803...   (a local trunk "0" must never be sent with the country code)
+  if (cc === "234") {                                   // Nigeria: 10 digits, mobile ranges start 7, 8 or 9 (70x 80x 81x 90x 91x)
+    if (!/^[789][01]\d{8}$/.test(nat)) return { error: "That doesn't look like a valid Nigerian mobile number. Use 10 digits, e.g. 803 123 4567." };
+  } else if (nat.length < 6 || nat.length > 14) return { error: "That phone number isn't the right length." };
+  return { cc, national: nat };
 }
 
-// Rate limiting (in memory; fine for one Render instance. A restart clears it).
-const stamps = new Map(), usedPins = new Map();
-const recent = (key, ms) => { const now = Date.now(), a = (stamps.get(key) || []).filter(t => now - t < ms); stamps.set(key, a); return a; };
-const add = (key) => { const a = stamps.get(key) || []; a.push(Date.now()); stamps.set(key, a); };
-const wait = (key, ms, max) => { const a = recent(key, ms); return a.length >= max ? Math.max(1, Math.ceil((a[0] + ms - Date.now()) / 1000)) : 0; };   // seconds to wait, 0 = allowed
-setInterval(() => { const now = Date.now(); for (const [k, a] of stamps) if (!a.length || now - a[a.length - 1] > 86400000) stamps.delete(k); for (const [k, e] of usedPins) if (e < now) usedPins.delete(k); }, 600000);
-let dayKey = "", dayCount = 0;
-const MIN = 60000, HOUR = 3600000, DAY = 86400000;
-
-const reply = (res, status, obj) => { res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(obj)); };
-const limited = (res, secs, msg) => { res.setHeader("Retry-After", secs); reply(res, 429, { ok: false, error: msg + " Try again in " + (secs > 90 ? Math.ceil(secs / 60) + " minutes." : secs + " seconds."), retryAfter: secs }); };
-
-async function alreadyRegistered(e164) {   // true = a WheelApp account already uses this number
-  if (!FIREBASE_DB_URL) return false;
-  try { const r = await fetch(FIREBASE_DB_URL + "/users/" + e164.slice(1) + ".json?shallow=true", { signal: AbortSignal.timeout(6000) }); return r.ok && (await r.json()) !== null; }
-  catch (e) { console.error("Duplicate check skipped (Firebase unreachable)."); return false; }
+// ---------- signed tickets: bind a verificationId to one phone number, expire after 10 minutes ----------
+const b64u = (b) => Buffer.from(b).toString("base64url");
+const sign = (data) => crypto.createHmac("sha256", CFG.secret).update(data).digest("base64url");
+function makeTicket(phoneKey, verificationId) {
+  const payload = b64u(JSON.stringify({ p: phoneKey, v: String(verificationId), e: Date.now() + 10 * 60 * 1000 }));
+  return payload + "." + sign(payload);
+}
+function readTicket(ticket, phoneKey) {
+  const [payload, sig] = String(ticket || "").split(".");
+  if (!payload || !sig) return null;
+  const good = sign(payload);
+  if (sig.length !== good.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(good))) return null;
+  try { const t = JSON.parse(Buffer.from(payload, "base64url").toString()); return t.p === phoneKey && t.e > Date.now() ? t : null; } catch (e) { return null; }
 }
 
-async function smsSend(d, ip, res) {
-  if (!SMS_ON) return reply(res, 503, { ok: false, error: "Text-message codes are not available right now." });
-  const to = toE164(d && d.phone);
-  if (!to) return reply(res, 400, { ok: false, error: "This phone number is not valid. Check the country and the number." });
-  if (d.purpose === "register" && await alreadyRegistered(to)) return reply(res, 409, { ok: false, error: "This phone number is already registered. Please sign in instead." });
-  let w;
-  if ((w = wait("ls:" + to, MIN, 1))) return limited(res, w, "A code was just sent.");            // 1 code a minute per number (matches the app's resend countdown)
-  if ((w = wait("lh:" + to, HOUR, 5))) return limited(res, w, "Too many codes for this number.");  // 5 an hour per number
-  if ((w = wait("ld:" + to, DAY, 10))) return limited(res, w, "Too many codes for this number today.");
-  if ((w = wait("ih:" + ip, HOUR, 10))) return limited(res, w, "Too many requests from this device.");   // 10 an hour per IP address
-  if ((w = wait("lock:" + to, 15 * MIN, 1))) return limited(res, w, "Too many wrong codes.");
-  const today = new Date().toISOString().slice(0, 10);
-  if (dayKey !== today) { dayKey = today; dayCount = 0; }
-  if (dayCount >= (parseInt(DAILY_SMS_CAP, 10) || 300)) return reply(res, 503, { ok: false, error: "Codes are paused for today. Please try again tomorrow." });
-  add("ls:" + to); add("lh:" + to); add("ld:" + to); add("ih:" + ip); dayCount++;                    // counted before the call, so parallel requests cannot slip through
+// ---------- Message Central ----------
+let tokenCache = { token: "", exp: 0 };
+async function mc(path, { method = "GET", token = "", query = {} } = {}) {
+  const qs = new URLSearchParams(query).toString();
+  const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 25000);
   try {
-    const { cc, national } = splitE164(to);
-    const r = await mcAuthed("POST", "/verification/v3/send", { countryCode: cc, flowType: "SMS", mobileNumber: national, otpLength: String(OTP_LENGTH) });
-    const code = mcCode(r), vid = r.j.data && r.j.data.verificationId;
-    if (code === "200" && vid) return reply(res, 200, { ok: true, retryAfter: 60, expiresIn: OTP_MINUTES * 60, ticket: makeTicket(to, vid) });
-    console.error("Message Central send failed:", r.status, code, r.j.message || (r.j.data && r.j.data.errorMessage) || "");
-    if (code === "501") console.error("-> Check MC_CUSTOMER_ID on Render.");
-    if (code === "800") return reply(res, 429, { ok: false, error: "Too many codes for this number. Please try again later.", retryAfter: 900 });
-    if (code === "506") return limited(res, 60, "A code was just sent.");
-    if (code === "511" || code === "400") return reply(res, 400, { ok: false, error: "This number cannot receive text messages. Check it and try again." });
-    reply(res, 502, { ok: false, error: "We couldn't send the text message. Please try again in a minute." });
-  } catch (e) {
-    console.error("Message Central send failed:", e && (e.mcCode || e.name), e && e.mcStatus || "");
-    if (e && e.message === "token") console.error("-> Token request failed. Check MC_CUSTOMER_ID and MC_PASSWORD on Render.");
-    reply(res, 502, { ok: false, error: "We couldn't send the text message. Please try again in a minute." });
+    const r = await fetch(CFG.base + path + (qs ? "?" + qs : ""), { method, headers: Object.assign({ accept: "*/*" }, token ? { authToken: token } : {}), signal: ctl.signal });
+    const text = await r.text(); let j = {}; try { j = JSON.parse(text); } catch (e) { j = { raw: text.slice(0, 200) }; }
+    return { status: r.status, body: j };
+  } finally { clearTimeout(timer); }
+}
+let tokenMode = "";
+async function getToken(force) {
+  if (!force && tokenCache.token && Date.now() < tokenCache.exp) return tokenCache.token;
+  const keys = [["base64-of-password", CFG.keyB64]].concat(CFG.rawKeyFallback ? [["raw-key", CFG.rawKeyFallback]] : []);
+  let last = { http: 0, msg: "no response" };
+  for (const [mode, key] of keys) {
+    const q = { customerId: CFG.customerId, key, scope: "NEW", country: CFG.authCountry };
+    if (CFG.email) q.email = CFG.email;
+    let r; try { r = await mc("/auth/v1/authentication/token", { query: q }); } catch (e) { last = { http: 0, msg: "cannot reach " + new URL(CFG.base).hostname + " (" + clean((e.cause && e.cause.code) || e.name) + ")" }; break; }
+    const tok = r.body && r.body.token;
+    if (r.status === 200 && tok) { tokenMode = mode; tokenCache = { token: tok, exp: Date.now() + 25 * 60 * 1000 }; return tok; }
+    last = { http: r.status, msg: clean((r.body && (r.body.message || r.body.errorMessage || r.body.error || r.body.raw)) || "") };
   }
+  // log only status + provider message (no key, no password, no customer id)
+  log("error", "mc_token_failed", { httpStatus: last.http, providerMessage: last.msg });
+  const e = new Error("token"); e.kind = "auth"; e.info = last; throw e;
+}
+async function withToken(fn) {
+  let tok = await getToken(false), r = await fn(tok);
+  if (r.status === 401 || r.status === 403 || (r.body && String(r.body.responseCode) === "401")) { tok = await getToken(true); r = await fn(tok); }
+  return r;
 }
 
-async function smsCheck(d, ip, res) {
-  if (!SMS_ON) return reply(res, 503, { ok: false, error: "Text-message codes are not available right now." });
-  const to = toE164(d && d.phone), code = String((d && d.code) || "").replace(/\s/g, "");
-  if (!to || !/^\d{4,8}$/.test(code)) return reply(res, 400, { ok: false, error: "Enter the " + OTP_LENGTH + "-digit code from the text message." });
-  const tk = readTicket(d.ticket);
-  if (!tk || tk.p !== to) return reply(res, 400, { ok: false, error: "This code expired. Request a new code." });
-  if (usedPins.has(tk.i)) return reply(res, 400, { ok: false, error: "This code was already used. Request a new code." });
-  let w;
-  if ((w = wait("lock:" + to, 15 * MIN, 1))) return limited(res, w, "Too many wrong codes.");
-  if ((w = wait("ic:" + ip, HOUR, 40))) return limited(res, w, "Too many attempts from this device.");
-  add("ic:" + ip);
-  const wrong = () => { add("fail:" + tk.i); if (recent("fail:" + tk.i, DAY).length >= PIN_ATTEMPTS) { add("lock:" + to); } add("failp:" + to); if (recent("failp:" + to, 15 * MIN).length >= PIN_ATTEMPTS) { add("lock:" + to); stamps.delete("failp:" + to); } };
-  if (recent("fail:" + tk.i, DAY).length >= PIN_ATTEMPTS) return reply(res, 400, { ok: false, error: "Too many wrong tries for this code. Request a new code." });
-  try {
-    const r = await mcAuthed("POST", "/verification/v3/validateOtp", { verificationId: tk.i, code });
-    const c = mcCode(r), status = r.j.data && r.j.data.verificationStatus;
-    if (c === "200" && status === "VERIFICATION_COMPLETED") { usedPins.set(tk.i, tk.e); stamps.delete("failp:" + to); return reply(res, 200, { ok: true }); }
-    if (c === "703") { usedPins.set(tk.i, tk.e); return reply(res, 400, { ok: false, error: "This code was already used. Request a new code." }); }
-    if (c === "705" || c === "505") return reply(res, 400, { ok: false, error: "This code expired. Request a new code." });
-    if (c === "800") return reply(res, 400, { ok: false, error: "Too many wrong tries for this code. Request a new code." });
-    if (c === "702" || c === "700") { wrong(); return reply(res, 400, { ok: false, error: "Incorrect code. Try again." }); }
-    console.error("Message Central verify failed:", r.status, c, r.j.message || (r.j.data && r.j.data.errorMessage) || "");
-    reply(res, 502, { ok: false, error: "We couldn't check the code. Please try again." });
-  } catch (e) {
-    console.error("Message Central verify failed:", e && (e.mcCode || e.name));
-    reply(res, 502, { ok: false, error: "We couldn't check the code. Please try again." });
-  }
+// Friendly text for Message Central responseCodes (documented codes only)
+const MC_ERRORS = {
+  506: "A code was already requested for this number. Please wait a moment and try again.",
+  511: "This country code isn't supported.",
+  700: "Verification failed. Request a new code.",
+  702: "Incorrect code. Check it and try again.",
+  703: "This code was already used. Request a new one.",
+  705: "That code has expired. Request a new one.",
+  800: "Too many attempts. Please wait before trying again.",
+};
+
+// ---------- abuse protection (in memory; fine for a single Render instance) ----------
+const lastSend = new Map(), hourly = new Map(), ipHits = new Map(), badTries = new Map();
+function limited(map, key, max, windowMs) {
+  const now = Date.now(), arr = (map.get(key) || []).filter((t) => now - t < windowMs);
+  if (arr.length >= max) { map.set(key, arr); return Math.ceil((windowMs - (now - arr[0])) / 1000); }
+  arr.push(now); map.set(key, arr); return 0;
 }
 
 // ---------- HTTP ----------
-const origins = ORIGIN.split(",").map(s => s.trim().replace(/\/+$/, "")).filter(Boolean);
-http.createServer((req, res) => {
-  const o = String(req.headers.origin || "").replace(/\/+$/, "");
-  res.setHeader("Access-Control-Allow-Origin", origins.includes("*") ? "*" : origins.includes(o) ? o : origins[0] || "");
-  res.setHeader("Vary", "Origin");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-  res.setHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
-  if (req.method === "OPTIONS") return res.writeHead(204).end();
-  if (req.method !== "POST") return res.end(req.url === "/health" ? JSON.stringify({ ok: true, sms: SMS_ON, push: !!(VAPID_PUBLIC && VAPID_PRIVATE) }) : "Wheel server is running");
-  const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress).split(",").pop().trim();
-  if ((hits[ip] = (hits[ip] || 0) + 1) > 120) return res.writeHead(429).end();
-  let body = "", tooBig = false;
-  req.on("data", c => { body += c; if (body.length > 10000) { tooBig = true; req.destroy(); } });
-  req.on("end", () => {
-    if (tooBig) return;
-    let d; try { d = JSON.parse(body); } catch (e) { return res.writeHead(400).end(); }
-    if (req.url === "/sms/send") return smsSend(d, ip, res).catch(() => reply(res, 500, { ok: false, error: "Something went wrong. Try again." }));
-    if (req.url === "/sms/verify") return smsCheck(d, ip, res).catch(() => reply(res, 500, { ok: false, error: "Something went wrong. Try again." }));
-    if (req.url === "/subscribe" && d && d.phone && d.subscription && d.subscription.endpoint) {
-      const list = (subs[d.phone] || []).filter(s => s.endpoint !== d.subscription.endpoint);
-      subs[d.phone] = [...list, d.subscription].slice(-3); save();
-    } else if (req.url === "/notify" && d && d.to) {
-      const to = String(d.to), from = String(d.from || "Wheel").slice(0, 60);
-      if (d.type === "call") {
-        stopRing(to);
-        const data = { type: "call", from, callType: d.callType };
-        let n = 1; push(to, data);
-        ringing[to] = setInterval(() => { if (++n > 6) return stopRing(to); push(to, data); }, 5000);
-      } else if (d.type === "cancel") {
-        if (ringing[to]) { stopRing(to); push(to, { type: "cancel", from }); }
-      } else push(to, { type: "message", from });
-    } else return res.writeHead(404).end();
-    res.writeHead(200).end("ok");
-  });
-}).listen(PORT);
+function corsHeaders(req) {
+  const o = req.headers.origin || "", any = CFG.origins.includes("*");
+  const allow = any ? "*" : CFG.origins.includes(o) ? o : "";
+  return Object.assign({ "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "600", "Vary": "Origin" }, allow ? { "Access-Control-Allow-Origin": allow } : {});
+}
+const send = (req, res, code, obj) => { res.writeHead(code, Object.assign({ "Content-Type": "application/json", "Cache-Control": "no-store" }, corsHeaders(req))); res.end(JSON.stringify(obj)); };
+const readBody = (req) => new Promise((ok, no) => { let s = ""; req.on("data", (c) => { s += c; if (s.length > 10000) { no(new Error("big")); req.destroy(); } }); req.on("end", () => { try { ok(s ? JSON.parse(s) : {}); } catch (e) { no(e); } }); });
+const configured = () => !!(CFG.customerId && CFG.keyB64 && CFG.secret);
+
+async function handleSend(req, res) {
+  const body = await readBody(req);
+  const ph = parsePhone(body); if (ph.error) return send(req, res, 400, { ok: false, error: ph.error });
+  const key = ph.cc + ph.national, m = maskPhone(key);
+  const wait = limited(lastSend, key, 1, 60 * 1000);   if (wait) return send(req, res, 429, { ok: false, error: "Please wait " + wait + " seconds before asking for another code.", retryAfter: wait });
+  if (limited(hourly, key, 5, 3600 * 1000)) return send(req, res, 429, { ok: false, error: "Too many codes requested for this number. Try again in an hour.", retryAfter: 3600 });
+  let r;
+  try { r = await withToken((tok) => mc("/verification/v3/send", { method: "POST", token: tok, query: { countryCode: ph.cc, mobileNumber: ph.national, flowType: "SMS", type: "OTP", otpLength: CFG.otpLength, customerId: CFG.customerId } })); }
+  catch (e) {
+    if (e.kind === "auth") return send(req, res, 502, { ok: false, error: "The SMS service rejected our login (Message Central token request failed" + (CFG.hideDetails ? "" : ": HTTP " + e.info.http + (e.info.msg ? ", " + e.info.msg : "")) + "). Check MC_CUSTOMER_ID / MC_PASSWORD on the server.", provider: { stage: "token", http: e.info.http, message: e.info.msg } });
+    const why = clean((e.cause && e.cause.code) || e.name); log("error", "mc_send_network", { phone: m, why }); return send(req, res, 502, { ok: false, error: "Could not reach the SMS provider (" + why + "). Please try again.", provider: { stage: "send", http: 0, message: why } });
+  }
+  const b = r.body || {}, d = b.data || {}, code = Number(b.responseCode || d.responseCode || r.status);
+  if (r.status === 200 && code === 200 && d.verificationId) {
+    log("log", "otp_sent", { phone: m, mcHttp: r.status });
+    return send(req, res, 200, { ok: true, ticket: makeTicket(key, d.verificationId), timeout: Number(d.timeout) || 60 });
+  }
+  lastSend.delete(key);                                     // a failed send must not lock the person out for a minute
+  log("error", "mc_send_failed", { phone: m, httpStatus: r.status, responseCode: b.responseCode, message: String(b.message || b.errorMessage || d.errorMessage || b.raw || "").slice(0, 160) });
+  const pmsg = clean(b.message || b.errorMessage || d.errorMessage || b.raw || "");
+  send(req, res, 502, { ok: false, error: (MC_ERRORS[code] || "We couldn't send the text message.") + (MC_ERRORS[code] ? "" : detail(b.responseCode || r.status, pmsg)), provider: { stage: "send", http: r.status, code: b.responseCode || null, message: pmsg } });
+}
+
+async function handleVerify(req, res) {
+  const body = await readBody(req);
+  const ph = parsePhone(body); if (ph.error) return send(req, res, 400, { ok: false, error: ph.error });
+  const key = ph.cc + ph.national, m = maskPhone(key), code = String(body.code || "").trim();
+  if (!/^[A-Za-z0-9]{4,8}$/.test(code)) return send(req, res, 400, { ok: false, error: "Enter the code from the text message." });
+  const t = readTicket(body.ticket || body.verificationId, key);
+  if (!t) return send(req, res, 400, { ok: false, error: "This code request has expired. Tap Resend OTP to get a new one." });
+  let r;
+  try { r = await withToken((tok) => mc("/verification/v3/validateOtp", { token: tok, query: { verificationId: t.v, code, customerId: CFG.customerId } })); }
+  catch (e) {
+    if (e.kind === "auth") return send(req, res, 502, { ok: false, error: "The SMS service rejected our login (HTTP " + e.info.http + "). Check MC_CUSTOMER_ID / MC_PASSWORD on the server.", provider: { stage: "token", http: e.info.http, message: e.info.msg } });
+    const why = clean((e.cause && e.cause.code) || e.name); log("error", "mc_verify_network", { phone: m, why }); return send(req, res, 502, { ok: false, error: "Could not reach the SMS provider (" + why + "). Please try again." });
+  }
+  const b = r.body || {}, d = b.data || {}, rc = Number(b.responseCode || r.status);
+  if (r.status === 200 && rc === 200 && /COMPLETED/i.test(String(d.verificationStatus || ""))) { log("log", "otp_verified", { phone: m }); return send(req, res, 200, { ok: true }); }
+  const n = (badTries.get(t.v) || 0) + 1; badTries.set(t.v, n);
+  log("error", "mc_verify_failed", { phone: m, httpStatus: r.status, responseCode: b.responseCode, status: d.verificationStatus || "" });
+  if (n >= 8) return send(req, res, 429, { ok: false, error: "Too many wrong attempts. Request a new code." });
+  send(req, res, 400, { ok: false, error: MC_ERRORS[rc] || ("Incorrect or expired code. Try again." + detail(b.responseCode || r.status, b.message)), provider: { stage: "verify", http: r.status, code: b.responseCode || null, message: clean(b.message) } });
+}
+
+// GET /diag?key=<DIAG_KEY>  : proves the Message Central login works. Sends NO SMS. Never returns a secret. Disabled unless DIAG_KEY is set.
+async function handleDiag(req, res) {
+  if (!CFG.diagKey) return send(req, res, 404, { ok: false, error: "Not found." });
+  const given = String(new URL(req.url, "http://x").searchParams.get("key") || "");
+  if (limited(ipHits, "diag" + (req.headers["x-forwarded-for"] || req.socket.remoteAddress), 20, 10 * 60 * 1000)) return send(req, res, 429, { ok: false, error: "Slow down." });
+  const a = crypto.createHash("sha256").update(given).digest(), b = crypto.createHash("sha256").update(CFG.diagKey).digest();
+  if (!crypto.timingSafeEqual(a, b)) return send(req, res, 403, { ok: false, error: "Wrong key." });
+  const out = { ok: true, env: { MC_CUSTOMER_ID: !!CFG.customerId, MC_PASSWORD_or_KEY: !!CFG.keyB64, MC_EMAIL: !!CFG.email, SERVER_SECRET: !!CFG.secret }, authCountry: CFG.authCountry, providerHost: new URL(CFG.base).hostname, hints: [] };
+  if (!CFG.customerId || !CFG.keyB64) { out.tokenOk = false; out.hints.push("MC_CUSTOMER_ID and MC_PASSWORD (or MC_KEY_BASE64) are not both set on Render."); return send(req, res, 200, out); }
+  if (!/^C-/i.test(CFG.customerId)) out.hints.push("Message Central customer IDs normally start with 'C-'. Copy it exactly from your dashboard.");
+  try { await getToken(true); out.tokenOk = true; out.authMode = tokenMode; if (tokenMode === "raw-key") out.hints.push("Your MC_PASSWORD is already the base64 key. It works, but better to move it to MC_KEY_BASE64."); }
+  catch (e) { out.tokenOk = false; out.provider = { http: e.info && e.info.http, message: e.info && e.info.msg }; out.hints.push("Message Central refused the login. Re-check MC_CUSTOMER_ID, the password, MC_EMAIL and MC_AUTH_COUNTRY (must match the account's registered country)."); }
+  send(req, res, 200, out);
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = req.url.split("?")[0];
+    if (req.method === "OPTIONS") { res.writeHead(204, corsHeaders(req)); return res.end(); }
+    if (req.method === "GET" && (url === "/" || url === "/health")) return send(req, res, 200, { ok: true, service: "wheel-sms", configured: configured(), has: { MC_CUSTOMER_ID: !!CFG.customerId, MC_PASSWORD_or_KEY: !!CFG.keyB64, MC_EMAIL: !!CFG.email, SERVER_SECRET: !!CFG.secret } });
+    if (req.method === "GET" && url === "/diag") return await handleDiag(req, res);
+    if (req.method !== "POST") return send(req, res, 404, { ok: false, error: "Not found." });
+    if (limited(ipHits, req.headers["x-forwarded-for"] || req.socket.remoteAddress, 40, 10 * 60 * 1000)) return send(req, res, 429, { ok: false, error: "Too many requests. Slow down.", retryAfter: 600 });
+    if (!configured()) { log("error", "server_not_configured", {}); return send(req, res, 503, { ok: false, error: "SMS is not set up on the server yet." }); }
+    if (url === "/sms/send") return await handleSend(req, res);
+    if (url === "/sms/verify") return await handleVerify(req, res);
+    send(req, res, 404, { ok: false, error: "Not found." });
+  } catch (e) { log("error", "unhandled", { name: e.name, message: String(e.message).slice(0, 120) }); send(req, res, 500, { ok: false, error: "Something went wrong. Please try again." }); }
+});
+
+if (process.argv.includes("--check")) {            // npm run check: proves the Message Central login works, sends nothing
+  (async () => {
+    console.log("customer id set:", !!CFG.customerId, "| key/password set:", !!CFG.keyB64, "| email set:", !!CFG.email, "| SERVER_SECRET set:", !!CFG.secret);
+    try { await getToken(true); console.log("Message Central token: OK via " + tokenMode + " (token not printed)"); process.exit(0); }
+    catch (e) { console.log("Message Central token: FAILED: HTTP " + e.info.http + (e.info.msg ? ", " + e.info.msg : "")); process.exit(1); }
+  })();
+} else if (require.main === module) {
+  server.listen(CFG.port, () => log("log", "listening", { port: CFG.port, configured: configured() }));
+}
+module.exports = { server, parsePhone };
