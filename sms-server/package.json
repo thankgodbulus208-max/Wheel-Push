@@ -1,0 +1,15 @@
+{
+  "name": "wheel-sms",
+  "version": "1.0.0",
+  "description": "WheelApp SMS OTP server (Message Central VerifyNow). Zero dependencies.",
+  "main": "server.js",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "check": "node server.js --check"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "UNLICENSED"
+}
