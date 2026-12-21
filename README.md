@@ -33,5 +33,6 @@ Put server.js and package.json (NOT render-keys.txt) in a GitHub repository, mak
    FIREBASE_DB_URL     https://wheelappg-default-rtdb.firebaseio.com (turns on the already-registered check)
    TERMII_BASE_URL    https://v4.api.termii.com (the default; only change it if your Termii dashboard shows another address)
    Optional: ALLOWED_COUNTRY_CODES (default 234), DAILY_SMS_CAP (default 300), OTP_MINUTES (default 10).
-3. Save. Render redeploys. Open https://YOUR-SERVER.onrender.com/health. It must show "sms":true.
-4. In index.html set window.WHEEL_SMS_API_URL to your Render address. That turns test mode off by itself.
+   WheelApp deployment update
+4. Save. Render redeploys. Open https://YOUR-SERVER.onrender.com/health. It must show "sms":true.
+5. In index.html set window.WHEEL_SMS_API_URL to your Render address. That turns test mode off by itself.
