@@ -106,7 +106,7 @@ window.WHEEL_GOOGLE_CLIENT_ID = window.WHEEL_GOOGLE_CLIENT_ID || "457597501289-e
 // ---- REAL SMS CODES: paste the https:// address of your SMS server (sms-server.js) between the quotes, e.g. "https://wheel-sms.onrender.com".
 // While it is empty, no text message can be sent, so sign-up and sign-in codes are not available.
 window.WHEEL_AUTH_URL = "";   // address of the sign-in server
-window.WHEEL_SMS_API_URL = "";   // PASTE your Render server address here, e.g. "https://wheel-server.onrender.com" (no slash at the end). Real SMS codes (Termii) start the moment this is filled.
+window.WHEEL_SMS_API_URL = "https://wheelapp-sms-service-2026.onrender.com";  // PASTE your Render server address here, e.g. "https://wheel-server.onrender.com" (no slash at the end). Real SMS codes (Termii) start the moment this is filled.
 // ---- TEST MODE: true = no text-message code is needed, the number just goes through. Anyone could claim any number, so set this to false (and fill the SMS address above) before the Play Store / App Store. ----
 window.WHEEL_SKIP_SMS = !String(window.WHEEL_SMS_API_URL || "").trim();   // test mode only while no SMS server address is set above
 // ---- REAL SMS CODES WITH FIREBASE: paste the Web API key of project wheelapp-ccebb (Firebase > Project settings > General > Web API Key) between the quotes. Once it is filled, every sign-up / add-account code is a real text message and the test mode above is ignored. ----
