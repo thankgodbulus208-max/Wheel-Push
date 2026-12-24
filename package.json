@@ -1,15 +1,7 @@
 {
-  "name": "wheel-sms",
-  "version": "1.0.0",
-  "description": "WheelApp SMS OTP server (Message Central VerifyNow). Zero dependencies.",
-  "main": "server.js",
+  "name": "wheel-ads",
   "private": true,
-  "scripts": {
-    "start": "node server.js",
-    "check": "node server.js --check"
-  },
-  "engines": {
-    "node": ">=18"
-  },
-  "license": "UNLICENSED"
+  "engines": { "node": ">=22" },
+  "scripts": { "start": "node ads-server.js", "test": "node ads-server.test.js" },
+  "dependencies": { "firebase-admin": "14.5.1" }
 }

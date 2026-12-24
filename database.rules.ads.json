@@ -1,0 +1,4 @@
+{
+  "adCampaigns": { ".read": false, ".write": false },
+  "adMedia": { ".read": false, ".write": false }
+}
